@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Entornos Virtuales
+venv/
+env/
+.env
+env_academia/
+
+# Jupyter Notebooks (Checkpoint)
+.ipynb_checkpoints/
+
+# Datos y BD (Importante: no subas los datos reales al repo)
+datos_procesados/
+datos_legacy/
+*.csv
+*.xlsx
+*.sqlite
+*.db
+
+# Credenciales y Configuración (¡Crítico!)
+.env
+config.json
+secret_keys.py
