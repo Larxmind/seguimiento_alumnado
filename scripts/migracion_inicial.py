@@ -1,76 +1,102 @@
-import pandas as pd
-import numpy as np
-import psycopg2
+import json
+import boto3
 import os
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
-import urllib.parse
 
-def relanzar_migracion_con_asistencia():
-    print("========================================================================")
-    print("🔄 RECONSTRUYENDO BASE DE DATOS RDS CON MÉTRICA DE ASISTENCIA DIGITAL")
-    print("========================================================================\n")
+def generar_prompt_tutor(payload_alumno):
+    """
+    Construye el System Prompt y el User Prompt inyectando los datos del alumno.
+    """
+    system_prompt = """Eres un Asistente de Orientación Académica experto en retención escolar.
+Tu objetivo es analizar los datos predictivos de estudiantes en riesgo de abandono escolar (Churn) y redactar un informe ejecutivo para el Tutor del alumno.
+
+REGLAS ESTRICTAS:
+1. No te dirijas al alumno, dirígete al Tutor Escolar.
+2. Sé objetivo, profesional y empático.
+3. Basa tus recomendaciones ÚNICAMENTE en los datos matemáticos y demográficos proporcionados. No inventes causas.
+4. Tu respuesta debe tener tres partes:
+   - Análisis de Situación: Resumen rápido de por qué ha saltado la alerta.
+   - Contexto del Alumno: Cómo su perfil demográfico o historial puede estar afectando.
+   - Plan de Acción Propuesto: 2 o 3 acciones concretas que el tutor debería tomar hoy.
+   - Borrador de Email: Un texto sugerido y empático que el tutor pueda copiar, pegar y enviar al alumno."""
+
+    user_prompt = f"""Por favor, genera el informe de alerta temprana para el siguiente estudiante:
     
+DATOS DEL SISTEMA PREDICTIVO:
+{json.dumps(payload_alumno, indent=2, ensure_ascii=False)}
+"""
+    return system_prompt, user_prompt
+
+def invocar_agente_aws(payload_alumno):
+    """
+    Se conecta a Amazon Bedrock e invoca a Claude 3 Haiku para generar el informe.
+    """
     load_dotenv()
+    system, user = generar_prompt_tutor(payload_alumno)
     
-    # 1. Carga del dataset crudo original de perfiles (OULAD)
-    ruta_base = 'datos_legacy/studentInfo.csv' 
-    if not os.path.exists(ruta_base):
-        print(f"[ERROR] No se encuentra el archivo base en {ruta_base}")
-        return
-        
-    df_origen = pd.read_csv(ruta_base)
-    
-    # 1.5. TRADUCCIÓN DE COLUMNAS AL ESPAÑOL (Mapeo OULAD -> Producción)
-    # Así nos aseguramos de que RDS tenga exactamente la estructura que espera tu ETL
-    df_origen = df_origen.rename(columns={
-        'id_student': 'id_alumno',
-        'gender': 'genero',
-        'highest_education': 'nivel_educativo',
-        'imd_band': 'nivel_economico',
-        'age_band': 'rango_edad',
-        'num_of_prev_attempts': 'intentos_previos',
-        'studied_credits': 'creditos_matriculados',
-        'disability': 'discapacidad',
-        'final_result': 'resultado_final'
-    })
-    
-    # 2. INGENIERÍA EN ORIGEN: Inyección probabilística de la Asistencia Digital
-    print("👉 Generando métrica nativa 'dias_asistencia_mes'...")
-    np.random.seed(42)
-    df_origen['dias_asistencia_mes'] = 0
-    
-    # Alumnos con perfil de abandono (Withdrawn / Fail): Asistencia baja
-    cond_abandono = df_origen['resultado_final'].isin(['Withdrawn', 'Fail'])
-    df_origen.loc[cond_abandono, 'dias_asistencia_mes'] = np.random.negative_binomial(n=2, p=0.3, size=cond_abandono.sum())
-    
-    # Alumnos con perfil activo (Pass / Distinction): Asistencia alta
-    cond_activos = ~cond_abandono
-    df_origen.loc[cond_activos, 'dias_asistencia_mes'] = 30 - np.random.negative_binomial(n=3, p=0.3, size=cond_activos.sum())
-    
-    # Acotación y tipado correcto para base de datos
-    df_origen['dias_asistencia_mes'] = df_origen['dias_asistencia_mes'].clip(0, 30).astype(int)
-    
-    # 3. CONEXIÓN Y VOLCADO A AWS RDS PERSONAL
-    print("\n👉 Conectando a AWS RDS para actualizar el esquema...")
-    db_user = os.getenv('PG_USER', 'postgres')
-    db_pass = os.getenv('PG_PASS')
-    db_host = os.getenv('PG_HOST')
-    db_port = os.getenv('PG_PORT', '5432')
-    db_name = os.getenv('PG_DB', 'postgres')
-    
-    db_pass_segura = urllib.parse.quote_plus(db_pass)
-    engine = create_engine(f'postgresql://{db_user}:{db_pass_segura}@{db_host}:{db_port}/{db_name}?sslmode=require')
-    
-    # Volcamos sustituyendo la tabla antigua (if_exists='replace')
-    print("👉 Sobrescribiendo la tabla 'alumnos_produccion' en RDS...")
-    df_origen.to_sql('alumnos_produccion', engine, if_exists='replace', index=False)
-    
-    print("\n========================================================================")
-    print("✅ ¡MIGRACIÓN INICIAL COMPLETADA CON ÉXITO EN AWS RDS!")
-    print(f" -> Tabla actualizada con {len(df_origen)} registros.")
-    print(" -> Nueva columna 'dias_asistencia_mes' disponible en el origen relacional.")
     print("========================================================================")
+    print("🚀 CONECTANDO CON AWS BEDROCK (CLAUDE 3 HAIKU)...")
+    print("========================================================================")
+    
+    try:
+        # Iniciamos el cliente de AWS Bedrock
+        client = boto3.client('bedrock-runtime')
+        
+        # ID del modelo de Anthropic en AWS
+        model_id = 'anthropic.claude-3-haiku-20240307-v1:0'
+        
+        # Formato específico requerido por la API de Claude 3
+        body = json.dumps({
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 1500,
+            "system": system,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": user
+                }
+            ],
+            "temperature": 0.3 # Baja temperatura = respuestas más lógicas y menos creativas/alucinadas
+        })
+
+        response = client.invoke_model(
+            body=body,
+            modelId=model_id,
+            accept='application/json',
+            contentType='application/json'
+        )
+        
+        # Decodificamos la respuesta
+        response_body = json.loads(response.get('body').read())
+        texto_generado = response_body.get('content')[0].get('text')
+        
+        print("\n📥 INFORME RECIBIDO:")
+        print("-" * 72)
+        print(texto_generado)
+        print("-" * 72)
+        
+        return texto_generado
+
+    except Exception as e:
+        print(f"\n❌ Error al conectar con AWS Bedrock: {e}")
+        print("Asegúrate de tener habilitado el acceso al modelo Claude 3 Haiku en la consola de AWS.")
+        return None
 
 if __name__ == "__main__":
-    relanzar_migracion_con_asistencia()
+    from explicabilidad_shap import obtener_explicacion_alumno
+    
+    print("1. Analizando alumno con Motor SHAP...")
+    payload = obtener_explicacion_alumno(
+        id_alumno=30268, 
+        ruta_modelo='datos_procesados/modelo_rf_optimizado.pkl',
+        ruta_datos_ml='datos_procesados/dataset_preparado_ml.csv',
+        ruta_datos_maestro='datos_procesados/dataset_maestro_churn.csv'
+    )
+    
+    if "error" in payload:
+        print(payload["error"])
+    elif not payload.get("alerta", False):
+        print(payload["mensaje"])
+    else:
+        print("2. Motor completado. Pasando contexto a IA Generativa...")
+        invocar_agente_aws(payload)
