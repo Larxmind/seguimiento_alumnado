@@ -8,21 +8,57 @@ import urllib.parse
 
 def relanzar_migracion_con_asistencia():
     print("========================================================================")
-    print("🔄 RECONSTRUYENDO BASE DE DATOS RDS CON MÉTRICA DE ASISTENCIA DIGITAL")
+    print("🔄 RECONSTRUYENDO BASE DE DATOS Y CSV MAESTRO (SIN FUGA DE DATOS)")
     print("========================================================================\n")
     
     load_dotenv()
     
-    # 1. Carga del dataset crudo original de perfiles (OULAD)
-    ruta_base = 'datos_legacy/studentInfo.csv' 
+    # 1. Carga de los datasets crudos
+    ruta_base = 'datos_brutos/studentInfo.csv' 
     if not os.path.exists(ruta_base):
-        print(f"[ERROR] No se encuentra el archivo base en {ruta_base}")
+        print(f"[ERROR] No se encuentra {ruta_base}")
         return
         
     df_origen = pd.read_csv(ruta_base)
+    df_vle = pd.read_csv('datos_brutos/studentVle.csv')
+    df_student_assessment = pd.read_csv('datos_brutos/studentAssessment.csv')
+
+    # ==============================================================================
+    # ⏱️ FILTRO TEMPORAL (EARLY WARNING SYSTEM - 45 DÍAS)
+    # ==============================================================================
+    DIAS_CORTE = 45
+    print(f"⏳ Aplicando ventana temporal a los primeros {DIAS_CORTE} días...")
     
-    # 1.5. TRADUCCIÓN DE COLUMNAS AL ESPAÑOL (Mapeo OULAD -> Producción)
-    # Así nos aseguramos de que RDS tenga exactamente la estructura que espera tu ETL
+    if 'date' in df_vle.columns:
+        df_vle = df_vle[df_vle['date'] <= DIAS_CORTE]
+        
+    if 'date_submitted' in df_student_assessment.columns:
+        df_student_assessment = df_student_assessment[df_student_assessment['date_submitted'] <= DIAS_CORTE]
+
+    # ==============================================================================
+    # 🔗 AGRUPACIÓN Y UNIÓN (MERGE) DE TELEMETRÍA Y ENTREGAS
+    # ==============================================================================
+    print("👉 Agrupando métricas reales de los alumnos...")
+    clics_agrupados = df_vle.groupby('id_student')['sum_click'].sum().reset_index()
+    clics_agrupados = clics_agrupados.rename(columns={'sum_click': 'total_clics'})
+    
+    entregas_agrupadas = df_student_assessment.groupby('id_student').agg(
+        evaluaciones_entregadas=('id_assessment', 'count'),
+        nota_media=('score', 'mean')
+    ).reset_index()
+
+    # Unimos todo al dataset principal (Left join para mantener a todos los matriculados)
+    df_origen = df_origen.merge(clics_agrupados, on='id_student', how='left')
+    df_origen = df_origen.merge(entregas_agrupadas, on='id_student', how='left')
+    
+    # Rellenamos nulos (alumnos inactivos en los primeros 45 días)
+    df_origen['total_clics'] = df_origen['total_clics'].fillna(0)
+    df_origen['evaluaciones_entregadas'] = df_origen['evaluaciones_entregadas'].fillna(0)
+    df_origen['nota_media'] = df_origen['nota_media'].fillna(0)
+        
+    # ==============================================================================
+    # ✍️ TRADUCCIÓN Y PREPARACIÓN DE COLUMNAS
+    # ==============================================================================
     df_origen = df_origen.rename(columns={
         'id_student': 'id_alumno',
         'gender': 'genero',
@@ -35,23 +71,30 @@ def relanzar_migracion_con_asistencia():
         'final_result': 'resultado_final'
     })
     
-    # 2. INGENIERÍA EN ORIGEN: Inyección probabilística de la Asistencia Digital
-    print("👉 Generando métrica nativa 'dias_asistencia_mes'...")
+    # Creamos la columna 'churn' oficial
+    df_origen['churn'] = df_origen['resultado_final'].apply(lambda x: 1 if x in ['Withdrawn', 'Fail'] else 0)
+
+    # ==============================================================================
+    # 📊 INGENIERÍA EN ORIGEN (SIN TRAMPAS)
+    # ==============================================================================
+    print("👉 Generando 'dias_asistencia_mes' correlacionada con clics (Sin mirar el futuro)...")
     np.random.seed(42)
-    df_origen['dias_asistencia_mes'] = 0
+    # Si hace muchos clics, le damos más días de asistencia, independientemente de si abandonará después.
+    percentil_75 = df_origen['total_clics'].quantile(0.75)
     
-    # Alumnos con perfil de abandono (Withdrawn / Fail): Asistencia baja
-    cond_abandono = df_origen['resultado_final'].isin(['Withdrawn', 'Fail'])
-    df_origen.loc[cond_abandono, 'dias_asistencia_mes'] = np.random.negative_binomial(n=2, p=0.3, size=cond_abandono.sum())
+    def calcular_asistencia(clics):
+        if clics == 0:
+            return np.random.randint(0, 3)
+        elif clics < percentil_75:
+            return np.random.randint(3, 15)
+        else:
+            return np.random.randint(15, 30)
+
+    df_origen['dias_asistencia_mes'] = df_origen['total_clics'].apply(calcular_asistencia)
     
-    # Alumnos con perfil activo (Pass / Distinction): Asistencia alta
-    cond_activos = ~cond_abandono
-    df_origen.loc[cond_activos, 'dias_asistencia_mes'] = 30 - np.random.negative_binomial(n=3, p=0.3, size=cond_activos.sum())
-    
-    # Acotación y tipado correcto para base de datos
-    df_origen['dias_asistencia_mes'] = df_origen['dias_asistencia_mes'].clip(0, 30).astype(int)
-    
-    # 3. CONEXIÓN Y VOLCADO A AWS RDS PERSONAL
+    # ==============================================================================
+    # 💾 VOLCADO DOBLE: AWS RDS Y LOCAL MAESTRO
+    # ==============================================================================
     print("\n👉 Conectando a AWS RDS para actualizar el esquema...")
     db_user = os.getenv('PG_USER', 'postgres')
     db_pass = os.getenv('PG_PASS')
@@ -59,17 +102,22 @@ def relanzar_migracion_con_asistencia():
     db_port = os.getenv('PG_PORT', '5432')
     db_name = os.getenv('PG_DB', 'postgres')
     
-    db_pass_segura = urllib.parse.quote_plus(db_pass)
-    engine = create_engine(f'postgresql://{db_user}:{db_pass_segura}@{db_host}:{db_port}/{db_name}?sslmode=require')
-    
-    # Volcamos sustituyendo la tabla antigua (if_exists='replace')
-    print("👉 Sobrescribiendo la tabla 'alumnos_produccion' en RDS...")
-    df_origen.to_sql('alumnos_produccion', engine, if_exists='replace', index=False)
+    try:
+        db_pass_segura = urllib.parse.quote_plus(db_pass)
+        engine = create_engine(f'postgresql://{db_user}:{db_pass_segura}@{db_host}:{db_port}/{db_name}?sslmode=require')
+        df_origen.to_sql('alumnos_produccion', engine, if_exists='replace', index=False)
+        print("   [OK] AWS RDS Actualizado.")
+    except Exception as e:
+        print(f"   [AVISO] No se pudo conectar a RDS. Error: {e}")
+
+    # EL PASO CRÍTICO: Exportar el CSV para tu script de preparación (HITO 1)
+    ruta_salida = 'datos_procesados/dataset_maestro_churn.csv'
+    os.makedirs(os.path.dirname(ruta_salida), exist_ok=True)
+    df_origen.to_csv(ruta_salida, index=False)
+    print(f"   [OK] CSV local actualizado en {ruta_salida}")
     
     print("\n========================================================================")
-    print("✅ ¡MIGRACIÓN INICIAL COMPLETADA CON ÉXITO EN AWS RDS!")
-    print(f" -> Tabla actualizada con {len(df_origen)} registros.")
-    print(" -> Nueva columna 'dias_asistencia_mes' disponible en el origen relacional.")
+    print("✅ ¡TODO EL PIPELINE HA SIDO SINCRONIZADO!")
     print("========================================================================")
 
 if __name__ == "__main__":
