@@ -25,17 +25,22 @@ TOPIC = 'telemetria_frontend'
 # Cargar logs reales del OULAD
 print("  -> Cargando logs históricos del sistema (studentVle.csv)...")
 try:
-    df_logs = pd.read_csv('datos_legacy/studentVle.csv', nrows=5000)
+    df_logs = pd.read_csv('datos_brutos/studentVle.csv', nrows=5000)
     df_logs = df_logs.rename(columns={
         'id_student': 'id_alumno',
         'id_site': 'id_recurso',
         'date': 'dia_del_curso',
+        
         'sum_click': 'numero_clics'
     })
+
+    df_logs = df_logs[df_logs['dia_del_curso'] <= 45]
+
+    
     eventos = df_logs[['id_alumno', 'id_recurso', 'dia_del_curso', 'numero_clics']].to_dict(orient='records')
     print(f"  -> {len(eventos)} eventos listos para ser emitidos.")
 except FileNotFoundError:
-    print("  -> ERROR: No se encuentra 'studentVle.csv' en 'datos_legacy'.")
+    print("  -> ERROR: No se encuentra 'studentVle.csv' en 'datos_brutos'.")
     exit(1)
 
 print("\n[EMITIENDO EVENTOS EN TIEMPO REAL - Pulsa Ctrl+C para detener]")
