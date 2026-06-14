@@ -40,7 +40,7 @@ def obtener_explicacion_alumno(id_alumno, ruta_modelo, ruta_datos_ml, ruta_datos
     }
     
     # 2. PREDICCIÓN Y EXPLICABILIDAD MATEMÁTICA (XAI)
-    X = df_ml.drop(columns=['churn'])
+    X = df_ml.drop(columns=['churn', 'code_presentation'], errors='ignore')
     perfil_alumno = X.iloc[[idx]]
     
     prob_abandono = modelo.predict_proba(perfil_alumno)[0][1]
