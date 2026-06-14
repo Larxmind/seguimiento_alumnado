@@ -32,7 +32,7 @@ def invocar_agente_aws(payload_alumno):
     system, user = generar_prompt_tutor(payload_alumno)
     
     try:
-        client = boto3.client('bedrock-runtime', region_name='eu-west-1')
+        client = boto3.client('bedrock-runtime', region_name='eu-south-2')
         
         # Usamos CONVERSE API (más moderna y tolerante)
         response = client.converse(
